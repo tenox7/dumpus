@@ -12,7 +12,7 @@ struct ContentView: View {
     @State private var showReplace = false
     @AppStorage("outputDir") private var outputDir = ContentView.defaultDir
     @AppStorage("formatISO") private var iso = true
-    @AppStorage("formatTLZ") private var tlz = false
+    @AppStorage("formatTLZ") private var tar = false
     @AppStorage("formatRAR") private var rar = false
     @AppStorage("formatZIP") private var zip = false
     @AppStorage("blockSize") private var blockSize = 1 << 20
@@ -57,9 +57,10 @@ struct ContentView: View {
                     Text("Format:")
                     HStack(spacing: 16) {
                         Toggle("ISO", isOn: $iso)
-                        Toggle("TLZ", isOn: archive($tlz))
+                            .help(Self.compressedHelp(.iso))
+                        Toggle("TAR", isOn: archive($tar))
                             .disabled(!mountable)
-                            .help(Dumper.plzipPath == nil ? "plzip not found, so TLZ writes .tar.gz. Install plzip for .tar.lz." : "")
+                            .help(Self.compressedHelp(.tar))
                         Toggle("RAR", isOn: archive($rar, available: Dumper.rarPath != nil))
                             .disabled(!mountable || Dumper.rarPath == nil)
                             .help(Dumper.rarPath == nil ? "rar not found. Install it from rarlab.com." : "")
@@ -67,6 +68,7 @@ struct ContentView: View {
                             .disabled(!mountable)
                     }
                     .toggleStyle(.checkbox)
+                    .disabled(selectedDisk == nil)  // until a disk is there to read
                 }
                 if !mountable {
                     GridRow {
@@ -175,7 +177,7 @@ struct ContentView: View {
         diskManager.disks.first { $0.id == selectedID }
     }
 
-    /// TLZ, RAR and ZIP need a file system that macOS can mount. Without a disk, keep them on.
+    /// TAR, RAR and ZIP need a file system that macOS can mount. Without a disk, keep them on.
     private var mountable: Bool {
         selectedDisk?.mountable ?? true
     }
@@ -187,7 +189,7 @@ struct ContentView: View {
 
     private var formats: [DumpFormat] {
         let rarOK = Dumper.rarPath != nil
-        return [iso ? .iso : nil, tlz && mountable ? .tlz : nil, rar && rarOK && mountable ? .rar : nil,
+        return [iso ? .iso : nil, tar && mountable ? .tar : nil, rar && rarOK && mountable ? .rar : nil,
                 zip && mountable ? .zip : nil].compactMap { $0 }
     }
 
@@ -250,6 +252,11 @@ struct ContentView: View {
             blockSize: blockSize,
             eject: ejectWhenDone
         ))
+    }
+
+    private static func compressedHelp(_ format: DumpFormat) -> String {
+        let help = "Saves name.\(format.ext)"
+        return Dumper.compressor.ext == "lz" ? help : help + ". Install plzip or lzip for .\(format.rawValue).lz."
     }
 
     private func chooseFolder() {

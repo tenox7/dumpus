@@ -3,16 +3,27 @@ import Security
 import CDumpus
 
 enum DumpFormat: String, CaseIterable {
-    case iso, tlz, rar, zip
+    case iso, tar, rar, zip
     var label: String { rawValue.uppercased() }
 
-    /// The file name extension. TLZ is a tar that plzip compresses, or gzip when plzip is not installed.
+    /// The file name extension. ISO and TAR are compressed: .iso.lz and .tar.lz, or .gz without plzip and lzip.
     var ext: String {
-        self == .tlz ? (Dumper.plzipPath != nil ? "tar.lz" : "tar.gz") : rawValue
+        switch self {
+        case .iso, .tar: return "\(rawValue).\(Dumper.compressor.ext)"
+        case .rar, .zip: return rawValue
+        }
     }
 
-    /// The extensions that Dumpus writes, and plain tar.
-    static let knownExtensions = ["iso", "tar.lz", "tar.gz", "tar", "rar", "zip"]
+    /// The extensions that Dumpus writes, and plain iso and tar.
+    static let knownExtensions = ["iso.lz", "iso.gz", "iso", "tar.lz", "tar.gz", "tar", "rar", "zip"]
+}
+
+/// Compresses ISO and TAR: plzip, else lzip, else gzip.
+struct Compressor {
+    let path: String
+    let ext: String  // "lz" or "gz"
+    var name: String { (path as NSString).lastPathComponent }
+    var command: [String] { [path, "-9"] }
 }
 
 struct DumpJob {
@@ -30,7 +41,9 @@ extension DumpError {
 
 final class Dumper {
     static let rarPath = findTool("rar")
-    static let plzipPath = findTool("plzip")
+    static let compressor = findTool("plzip").map { Compressor(path: $0, ext: "lz") }
+        ?? findTool("lzip").map { Compressor(path: $0, ext: "lz") }
+        ?? Compressor(path: "/usr/bin/gzip", ext: "gz")
 
     /// Apps that start from the Finder do not get the shell's PATH, so look in the usual folders.
     private static func findTool(_ name: String) -> String? {
@@ -101,6 +114,12 @@ final class Dumper {
     static func stopRunningTool() {
         runningLock.lock()
         runningTools.filter(\.isRunning).forEach { $0.terminate() }
+        runningLock.unlock()
+    }
+
+    private static func setRunningTools(_ procs: [Process]) {
+        runningLock.lock()
+        runningTools = procs
         runningLock.unlock()
     }
 
@@ -208,29 +227,30 @@ final class Dumper {
         let total = UInt64(sector) * sectors
         let chunk = max(sector, job.blockSize / sector * sector)
 
-        let url = job.directory.appendingPathComponent(job.baseName + ".iso")
-        let out = open(url.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
-        guard out >= 0 else {
-            let reason = errnoString()
-            throw DumpError("\(tag): cannot create \(url.lastPathComponent): \(reason)")
-        }
-        var isOpen = true
+        let url = job.directory.appendingPathComponent("\(job.baseName).\(DumpFormat.iso.ext)")
+        let output = try CompressorRun(Self.compressor, output: url, tag: tag)
+        Self.setRunningTools([output.process])  // Stop ends it
+        defer { Self.setRunningTools([]) }
         do {
-            try copy(from: fd, to: out, total: total, sector: sector, chunk: chunk, tag: tag, path: path)
-            isOpen = false
-            guard close(out) == 0 else {
-                let reason = errnoString()
-                throw DumpError("\(tag): write error: \(reason)")
+            try copy(from: fd, to: output.input, total: total, sector: sector, chunk: chunk, tag: tag, path: path)
+            // The compressor may still hold much of the data in memory.
+            output.closeInput()
+            while output.process.isRunning {
+                setStatus("\(tag): compressing, \(formatBytes(fileSize(url))) in \(url.lastPathComponent)")
+                Thread.sleep(forTimeInterval: 0.25)
             }
+            if let failure = output.finish() { throw DumpError("\(tag): \(failure)") }
         } catch {
-            if isOpen { close(out) }
+            let failure = output.stop()
             unlink(url.path)  // never keep an incomplete image
+            if appState.cancelled { throw DumpError.cancelled }
+            if let failure { throw DumpError("\(tag): \(failure)") }  // the compressor failed first: say why
             throw error
         }
         return url.lastPathComponent
     }
 
-    /// Copies the device to the file. Stops at the first read error, with no retries:
+    /// Copies the device to the compressor. Stops at the first read error, with no retries:
     /// a disc with errors must be cleaned and dumped again.
     private func copy(from fd: Int32, to out: Int32, total: UInt64, sector: Int, chunk: Int,
                       tag: String, path: String) throws {
@@ -391,7 +411,7 @@ final class Dumper {
         return fd
     }
 
-    // MARK: - TLZ, RAR, ZIP
+    // MARK: - TAR, RAR, ZIP
 
     private func archive(_ format: DumpFormat, _ job: DumpJob, tag: String) throws -> [String] {
         var volumes = DiskManager.dataVolumes(of: job.disk)
@@ -445,23 +465,15 @@ final class Dumper {
 
         let tool: Tool
         switch format {
-        case .tlz:
-            // tar lists the files on stderr. With plzip, tar writes the archive to stdout, for plzip.
-            if let plzip = Self.plzipPath {
-                tool = Tool(path: "/usr/bin/tar",
-                            args: ["-c", "-v", "-f", "-", "-C", root.path] + items,
-                            total: count.files + count.dirs,
-                            isEntry: { $0.hasPrefix("a ") },
-                            isError: { $0.hasPrefix("tar: ") || $0.hasPrefix("plzip: ") },
-                            compressor: [plzip, "-9"])
-            } else {
-                tool = Tool(path: "/usr/bin/tar",
-                            args: ["-c", "-z", "--options", "gzip:compression-level=9", "-v", "-f", url.path,
-                                   "-C", root.path] + items,
-                            total: count.files + count.dirs,
-                            isEntry: { $0.hasPrefix("a ") },
-                            isError: { $0.hasPrefix("tar: ") })
-            }
+        case .tar:
+            // tar lists the files on stderr and writes the archive to stdout, for the compressor.
+            let compressor = Self.compressor
+            tool = Tool(path: "/usr/bin/tar",
+                        args: ["-c", "-v", "-f", "-", "-C", root.path] + items,
+                        total: count.files + count.dirs,
+                        isEntry: { $0.hasPrefix("a ") },
+                        isError: { $0.hasPrefix("tar: ") || $0.hasPrefix(compressor.name + ": ") },
+                        compressor: compressor.command)
         case .zip:
             tool = Tool(path: "/usr/bin/zip",
                         args: ["-r", "-y", url.path] + items,
@@ -555,14 +567,8 @@ final class Dumper {
         fds.subtracting(messages).forEach { close($0) }
         fds = Set(messages)
 
-        Self.runningLock.lock()
-        Self.runningTools = procs
-        Self.runningLock.unlock()
-        defer {
-            Self.runningLock.lock()
-            Self.runningTools = []
-            Self.runningLock.unlock()
-        }
+        Self.setRunningTools(procs)
+        defer { Self.setRunningTools([]) }
 
         let readers = messages.map { _ in LineReader(isEntry: tool.isEntry, isError: tool.isError) }
         let reading = DispatchGroup()
@@ -586,7 +592,7 @@ final class Dumper {
                 procs.filter(\.isRunning).forEach { $0.terminate() }
             }
             let done = readers.map(\.entries).reduce(0, +)
-            let size = (try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? UInt64) ?? 0
+            let size = fileSize(output)
             setProgress(tool.total > 0 ? min(Double(done) / Double(tool.total), 0.99) : 0)
             setStatus("\(tag): \(done) of \(tool.total) files, \(formatBytes(size)) in \(output.lastPathComponent)")
             Thread.sleep(forTimeInterval: 0.25)
@@ -669,6 +675,10 @@ final class Dumper {
             .map { $0.hasPrefix("-") || $0.hasPrefix("@") ? "./" + $0 : $0 }  // not options for tar and zip
     }
 
+    private func fileSize(_ url: URL) -> UInt64 {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+    }
+
     private func uniqueURL(_ dir: URL, _ base: String, _ ext: String) -> URL {
         var url = dir.appendingPathComponent("\(base).\(ext)")
         var n = 2
@@ -677,6 +687,84 @@ final class Dumper {
             n += 1
         }
         return url
+    }
+
+    /// A compressor that writes a file. Write the data to `input`, then call finish().
+    private final class CompressorRun {
+        let input: Int32
+        let process = Process()
+        private let errors = Pipe()
+        private let name: String
+        private var inputOpen = true
+        private var result: String??  // set when the compressor has ended
+
+        init(_ compressor: Compressor, output url: URL, tag: String) throws {
+            name = compressor.name
+            let file = open(url.path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o644)
+            guard file >= 0 else {
+                let reason = errnoString()
+                throw DumpError("\(tag): cannot create \(url.lastPathComponent): \(reason)")
+            }
+            defer { close(file) }
+            // Close on exec: the compressor must not keep the write end, or it never sees the end of its input.
+            var ends: [Int32] = [0, 0]
+            guard pipe(&ends) == 0 else {
+                let reason = errnoString()
+                unlink(url.path)
+                throw DumpError("\(tag): pipe: \(reason)")
+            }
+            defer { close(ends[0]) }
+            ends.forEach { _ = fcntl($0, F_SETFD, FD_CLOEXEC) }
+            _ = fcntl(ends[1], F_SETNOSIGPIPE, 1)  // when the compressor stops, a write fails instead of killing the app
+            process.executableURL = URL(fileURLWithPath: compressor.path)
+            process.arguments = Array(compressor.command.dropFirst())
+            process.standardInput = FileHandle(fileDescriptor: ends[0], closeOnDealloc: false)
+            process.standardOutput = FileHandle(fileDescriptor: file, closeOnDealloc: false)
+            process.standardError = errors
+            do {
+                try process.run()
+            } catch {
+                close(ends[1])
+                unlink(url.path)
+                throw DumpError("\(tag): cannot run \(compressor.path): \(error.localizedDescription)")
+            }
+            input = ends[1]
+        }
+
+        /// The end of the data: the compressor writes the rest and stops.
+        func closeInput() {
+            guard inputOpen else { return }
+            close(input)
+            inputOpen = false
+        }
+
+        /// Ends the input and waits for the compressor. Returns why it failed, or nil.
+        func finish() -> String? {
+            if let result { return result }
+            closeInput()
+            let text = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            process.waitUntilExit()
+            let failure: String?
+            if process.terminationStatus == 0 && process.terminationReason == .exit {
+                failure = nil
+            } else if let line = text.split(whereSeparator: \.isNewline).last {
+                failure = String(line)
+            } else {
+                failure = process.terminationReason == .uncaughtSignal
+                    ? "\(name) stopped by signal \(process.terminationStatus)"
+                    : "\(name) failed with exit code \(process.terminationStatus)"
+            }
+            result = .some(failure)
+            return failure
+        }
+
+        /// Stops the compressor. Returns its error message if it failed by itself, before it was stopped.
+        func stop() -> String? {
+            if result == nil && process.isRunning { process.terminate() }
+            let failure = finish()
+            let terminated = process.terminationReason == .uncaughtSignal && process.terminationStatus == SIGTERM
+            return terminated ? nil : failure
+        }
     }
 
     // MARK: - Status
