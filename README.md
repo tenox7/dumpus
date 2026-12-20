@@ -12,6 +12,8 @@ A GUI media dumper for macOS. Dufus in reverse: it dumps CD, DVD and USB media t
 Dumpus mounts and unmounts the media as each format needs, then puts it back as it was.
 On the first read error it stops, with no retries, deletes the incomplete file and shows a big error sign.
 Clean the disc and dump it again.
+Only exception: CD-Rs burned Track-At-Once end in 2 run-out sectors that no drive can read.
+If only these fail, and the ISO 9660 file system ends before them, the ISO ends there.
 Reading the raw device needs root: Dumpus asks for an admin password, like Dufus.
 
 ## Password prompts

@@ -134,10 +134,11 @@ final class DiskManager: ObservableObject {
     /// A CD has raw 2352-byte sectors on the whole disk. Its 2048-byte data is in a partition:
     /// diskNs0 for linked data tracks (normal ISO 9660 CDs), else the first data track
     /// (for example diskNs1 on Mac CDs with a partition map). Other media: the whole disk.
-    static func isoSource(for bsd: String) throws -> String {
+    /// `isCD` is true when the device is a CD track.
+    static func isoSource(for bsd: String) throws -> (bsd: String, isCD: Bool) {
         guard let entry = service(bsd) else { throw DumpError("\(bsd) not found") }
         defer { IOObjectRelease(entry) }
-        guard IOObjectConformsTo(entry, "IOCDMedia") != 0 else { return bsd }
+        guard IOObjectConformsTo(entry, "IOCDMedia") != 0 else { return (bsd, false) }
 
         var tracks: [(id: Int, bsd: String, blockSize: Int)] = []
         children(of: entry) { scheme in
@@ -148,9 +149,9 @@ final class DiskManager: ObservableObject {
                 tracks.append((p["Partition ID"] as? Int ?? -1, name, p["Preferred Block Size"] as? Int ?? 0))
             }
         }
-        if let linked = tracks.first(where: { $0.id == 0 }) { return linked.bsd }
-        if let data = tracks.sorted(by: { $0.id < $1.id }).first(where: { $0.blockSize == 2048 }) { return data.bsd }
-        if tracks.isEmpty, properties(of: entry)?["Preferred Block Size"] as? Int == 2048 { return bsd }
+        if let linked = tracks.first(where: { $0.id == 0 }) { return (linked.bsd, true) }
+        if let data = tracks.sorted(by: { $0.id < $1.id }).first(where: { $0.blockSize == 2048 }) { return (data.bsd, true) }
+        if tracks.isEmpty, properties(of: entry)?["Preferred Block Size"] as? Int == 2048 { return (bsd, true) }
         throw DumpError("No data track on this CD (audio CD?)")
     }
 

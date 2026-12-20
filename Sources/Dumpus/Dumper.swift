@@ -213,7 +213,8 @@ final class Dumper {
             setStatus("\(tag): unmounting…")
             try DiskOps.unmount(job.disk)
         }
-        let path = "/dev/r" + (try DiskManager.isoSource(for: job.disk))
+        let source = try DiskManager.isoSource(for: job.disk)
+        let path = "/dev/r" + source.bsd
         setStatus("\(tag): opening \(path)…")
         let fd = try openDevice(path)
         defer { close(fd) }
@@ -231,8 +232,10 @@ final class Dumper {
         let output = try CompressorRun(Self.compressor, output: url, tag: tag)
         Self.setRunningTools([output.process])  // Stop ends it
         defer { Self.setRunningTools([]) }
+        var copied: UInt64 = 0
         do {
-            try copy(from: fd, to: output.input, total: total, sector: sector, chunk: chunk, tag: tag, path: path)
+            copied = try copy(from: fd, to: output.input, total: total, sector: sector, chunk: chunk,
+                              runOut: source.isCD ? Self.cdRunOutSectors : 0, tag: tag, path: path)
             // The compressor may still hold much of the data in memory.
             output.closeInput()
             while output.process.isRunning {
@@ -247,38 +250,76 @@ final class Dumper {
             if let failure { throw DumpError("\(tag): \(failure)") }  // the compressor failed first: say why
             throw error
         }
-        return url.lastPathComponent
+        let left = (total - copied) / UInt64(sector)
+        return left == 0 ? url.lastPathComponent : "\(url.lastPathComponent) (without \(left) unreadable run-out sectors)"
     }
 
-    /// Copies the device to the compressor. Stops at the first read error, with no retries:
-    /// a disc with errors must be cleaned and dumped again.
-    private func copy(from fd: Int32, to out: Int32, total: UInt64, sector: Int, chunk: Int,
-                      tag: String, path: String) throws {
-        guard let buf = valloc(chunk) else { throw DumpError("\(tag): out of memory") }
+    /// A CD track written Track-At-Once (most CD-Rs) ends in 2 run-out sectors.
+    /// The TOC counts them in the track, but no drive can read them.
+    private static let cdRunOutSectors: UInt64 = 2
+
+    /// Copies the device to the compressor. Returns the bytes copied.
+    /// Stops at the first read error, with no retries: a disc with errors must be cleaned and dumped again.
+    /// Only the last `runOut` sectors may fail: then the image ends before them,
+    /// if the ISO 9660 file system (when there is one) ends before them too.
+    private func copy(from fd: Int32, to out: Int32, total: UInt64, sector: Int, chunk: Int, runOut: UInt64,
+                      tag: String, path: String) throws -> UInt64 {
+        guard let buf = valloc(max(chunk, 2048)) else { throw DumpError("\(tag): out of memory") }  // 2048: isoVolumeBytes
         defer { free(buf) }
         let start = Date()
         var lastReport = Date.distantPast
         var offset: UInt64 = 0
-        while offset < total {
-            if appState.cancelled { throw DumpError.cancelled }
-            let len = Int(min(UInt64(chunk), total - offset))
-            let n = pread(fd, buf, len, off_t(offset))
-            guard n == len else {
-                let reason = n < 0 ? errnoString() : "end of media"
-                throw DumpError("\(tag): read error at sector \(offset / UInt64(sector)), "
-                                + "\(formatBytes(offset)) of \(formatBytes(total)): \(reason). "
-                                + "Clean the disc and try again.")
-            }
+        let runOutStart = total - min(total, runOut * UInt64(sector))
+
+        func save(_ len: Int) throws {
             guard writeAll(out, buf, len) else {
                 let reason = errnoString()
                 throw DumpError("\(tag): write error: \(reason)")
             }
             offset += UInt64(len)
+        }
+
+        while offset < total {
+            if appState.cancelled { throw DumpError.cancelled }
+            let len = Int(min(UInt64(chunk), total - offset))
+            if pread(fd, buf, len, off_t(offset)) == len {
+                try save(len)
+            } else {
+                // Read the chunk again, one sector at a time, to find the sector that fails.
+                let end = offset + UInt64(len)
+                while offset < end {
+                    let n = pread(fd, buf, sector, off_t(offset))
+                    if n == sector {
+                        try save(sector)
+                        continue
+                    }
+                    let reason = n < 0 ? errnoString() : "end of media"
+                    if offset >= runOutStart && (isoVolumeBytes(fd, buf, sector: sector) ?? 0) <= offset {
+                        return offset
+                    }
+                    throw DumpError("\(tag): read error at sector \(offset / UInt64(sector)), "
+                                    + "\(formatBytes(offset)) of \(formatBytes(total)): \(reason). "
+                                    + "Clean the disc and try again.")
+                }
+            }
             if Date().timeIntervalSince(lastReport) >= 0.25 || offset == total {
                 lastReport = Date()
                 reportISO(tag: tag, path: path, done: offset, total: total, start: start)
             }
         }
+        return offset
+    }
+
+    /// The size of the ISO 9660 file system, from its primary volume descriptor at 32 KB, or nil.
+    /// `buf` must hold 2048 bytes and one sector.
+    private func isoVolumeBytes(_ fd: Int32, _ buf: UnsafeMutableRawPointer, sector: Int) -> UInt64? {
+        let len = max(sector, 2048)
+        guard 32768 % sector == 0, pread(fd, buf, len, 32768) == len else { return nil }
+        let pvd = buf.assumingMemoryBound(to: UInt8.self)
+        guard pvd[0] == 1, (1...5).map({ pvd[$0] }) == Array("CD001".utf8) else { return nil }
+        let blocks = (80...83).reversed().reduce(UInt64(0)) { $0 << 8 | UInt64(pvd[$1]) }
+        let blockSize = UInt64(pvd[128]) | UInt64(pvd[129]) << 8
+        return blocks * blockSize
     }
 
     private func reportISO(tag: String, path: String, done: UInt64, total: UInt64, start: Date) {
